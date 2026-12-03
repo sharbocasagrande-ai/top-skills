@@ -1,10 +1,20 @@
 name: Sincronizar skills do Rafael
 
+# O repositorio deixou de ser um fork de rafaelnasch/top-skills no GitHub
+# (entre 30/11 e 02/12/2026 a API passou a devolver parent = null). Por isso a
+# rota "merge-upstream" do GitHub nao funciona mais. A sincronizacao agora busca
+# a origem pelo git e faz merge normal, sem forcar nada.
+
 on:
   schedule:
     # Todos os dias, aproximadamente as 04:17 de Sao Paulo (07:17 UTC).
     - cron: '17 7 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'So conferir a origem e o merge, sem enviar nada para a main'
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths: ['.github/workflows/sync-upstream.yml']
@@ -16,38 +26,64 @@ concurrency:
   group: sync-upstream-main
   cancel-in-progress: false
 
+env:
+  UPSTREAM_URL: https://github.com/rafaelnasch/top-skills.git
+  UPSTREAM_NAME: rafaelnasch/top-skills
+
 jobs:
   sync:
     if: github.repository == 'sharbocasagrande-ai/top-skills'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Sincronizar main com rafaelnasch/top-skills
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sincronizar com rafaelnasch/top-skills
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Envia para a main so quando roda na propria main e nao e teste.
+          DO_PUSH: ${{ github.ref == 'refs/heads/main' && github.event.inputs.dry_run != 'true' }}
         run: |
           set -euo pipefail
 
-          parent="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')"
-          if [[ "$parent" != 'rafaelnasch/top-skills' ]]; then
-            echo '::error::O repositorio de origem mudou. Revise a configuracao antes de sincronizar.'
+          summary() { printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          summary "Origem: https://github.com/$UPSTREAM_NAME"
+          summary ''
+
+          if ! head_ref="$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref "$UPSTREAM_URL" HEAD | awk '/^ref:/ {print $2; exit}')" || [[ -z "$head_ref" ]]; then
+            echo "::error::A origem $UPSTREAM_NAME nao esta acessivel (apagada, privada ou renomeada). Nada foi alterado."
+            summary 'Resultado: origem inacessivel. Nada foi alterado.'
+            exit 1
+          fi
+          upstream_branch="${head_ref#refs/heads/}"
+          summary "Branch da origem: $upstream_branch"
+
+          git fetch --no-tags "$UPSTREAM_URL" "$upstream_branch"
+          upstream_sha="$(git rev-parse FETCH_HEAD)"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            summary "Resultado: a main ja contem tudo da origem ($upstream_sha). Nada a fazer."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # Merge normal: conflito faz a execucao falhar, sem forcar nada.
+          if ! git merge --no-edit -m "Sincroniza com $UPSTREAM_NAME ($upstream_sha)" "$upstream_sha"; then
+            git merge --abort || true
+            echo '::error::Conflito ao juntar com a origem. Revise manualmente; nada foi enviado.'
+            summary 'Resultado: conflito. Nada foi enviado.'
             exit 1
           fi
 
-          # A API faz merge e preserva o historico. Conflitos causam falha;
-          # nenhuma atualizacao forcada ou substituicao de branch e usada.
-          if ! result="$(gh api --method POST \
-            -H 'Accept: application/vnd.github+json' \
-            "repos/$GITHUB_REPOSITORY/merge-upstream" \
-            -f branch=main --jq '.message')"; then
-            echo '::error::Sincronizacao interrompida. Verifique os detalhes acima; conflitos ou restricoes de acesso exigem revisao.'
-            exit 1
+          if [[ "$DO_PUSH" != 'true' ]]; then
+            summary "Teste: o merge com $upstream_sha funciona. Nada foi enviado."
+            exit 0
           fi
 
-          printf '%s\n' "$result"
-          {
-            printf 'Origem: https://github.com/rafaelnasch/top-skills\n\n'
-            printf 'Destino: https://github.com/sharbocasagrande-ai/top-skills/tree/main\n\n'
-            printf '%s\n' "$result"
-          } >> "$GITHUB_STEP_SUMMARY"
+          git push origin HEAD:main
+          summary "Resultado: main atualizada com $upstream_sha."
